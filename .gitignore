@@ -1,0 +1,15 @@
+.vs/
+x64/
+Debug/
+Release/
+*.user
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.log
+*.tlog
+
+*10000x10000*.txt
+*_par.txt
+*_cuda.txt
