@@ -2,6 +2,8 @@
 #include <fstream>
 #include <string>
 #include <chrono>
+#include <algorithm>
+#include <cstdlib>
 #include "cuda_runtime.h"
 #include "device_launch_parameters.h"
 
@@ -126,4 +128,126 @@ __global__ void convolve(int* matrix, int* saved_rows, int* conv_matrix, int n, 
         }
     }
     matrix[row * m + col] = convolved_sum;
+}
+
+void check_cuda(cudaError_t error) {
+    if (error != cudaSuccess) {
+        cerr << "CUDA error: " << cudaGetErrorString(error) << '\n';
+        exit(1);
+    }
+}
+
+double run_cuda(int b) {
+    int* d_F = nullptr;
+    int* d_C = nullptr;
+    int* d_saved = nullptr;
+    int* d_previous = nullptr;
+
+    const size_t row_bytes = static_cast<size_t>(m) * sizeof(int);
+    const size_t matrix_bytes = static_cast<size_t>(n) * row_bytes;
+    const int maximum_chunk_rows = min(b, n);
+
+    check_cuda(cudaMalloc((void**)&d_F, matrix_bytes));
+    check_cuda(cudaMalloc((void**)&d_C, 9 * sizeof(int)));
+    check_cuda(cudaMalloc(
+        (void**)&d_saved,
+        static_cast<size_t>(maximum_chunk_rows + 1) * row_bytes
+    ));
+    check_cuda(cudaMalloc((void**)&d_previous, row_bytes));
+
+    auto start_time = chrono::steady_clock::now();
+
+    cudaMemcpy(d_F, F, matrix_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_C, C, 9 * sizeof(int), cudaMemcpyHostToDevice);
+
+    for (int start = 0; start < n; start += b) {
+        const int rows = min(b, n - start);
+
+        // The original row above this chunk goes into buffer row 0.
+        if (start == 0) {
+            cudaMemcpy(
+                d_saved, d_F, row_bytes, cudaMemcpyDeviceToDevice
+            );
+        } else {
+            cudaMemcpy(
+                d_saved, d_previous, row_bytes, cudaMemcpyDeviceToDevice
+            );
+        }
+
+        // Copy the original rows of this chunk into the buffer.
+        cudaMemcpy(
+            d_saved + m,
+            d_F + static_cast<size_t>(start) * m,
+            static_cast<size_t>(rows) * row_bytes,
+            cudaMemcpyDeviceToDevice
+        );
+
+        // Save the original last row before the kernel changes it.
+        cudaMemcpy(
+            d_previous,
+            d_F + static_cast<size_t>(start + rows - 1) * m,
+            row_bytes,
+            cudaMemcpyDeviceToDevice
+        );
+
+        const int threads_per_block = 256;
+        const int elements = rows * m;
+        const int blocks =
+            (elements + threads_per_block - 1) / threads_per_block;
+
+        convolve<<<blocks, threads_per_block>>>(
+            d_F, d_saved, d_C, n, m, start, rows
+        );
+    }
+
+    check_cuda(cudaDeviceSynchronize());
+
+    cudaMemcpy(F, d_F, matrix_bytes, cudaMemcpyDeviceToHost);
+
+    auto stop_time = chrono::steady_clock::now();
+    double milliseconds =
+        chrono::duration<double, milli>(stop_time - start_time).count();
+
+    cudaFree(d_previous);
+    cudaFree(d_saved);
+    cudaFree(d_C);
+    cudaFree(d_F);
+
+    return milliseconds;
+}
+
+int main(int argc, char* argv[]) {
+    if (argc != 3) {
+        cerr << "Usage: cuda.exe <matrix-size> <rows-per-chunk>\n";
+        cerr << "Example: cuda.exe 10x10 4\n";
+        return 1;
+    }
+
+    string matrix_size = argv[1];
+    int b = stoi(argv[2]);
+
+    if (b <= 0) {
+        cerr << "Rows per chunk must be positive.\n";
+        return 1;
+    }
+
+    string base = "data/";
+    string input_path = base + "date_" + matrix_size + ".txt";
+    string cpu_path = base + "output_" + matrix_size + ".txt";
+    string gpu_path = base + "output_" + matrix_size + "_cuda.txt";
+
+    read_input(input_path);
+
+    double milliseconds = run_cuda(b);
+
+    write_output(gpu_path);
+    bool correct = compare_files(cpu_path, gpu_path);
+
+    if (!correct) {
+        cout << "WRONG RESULT\n";
+    }
+    cout << milliseconds << '\n';
+
+    delete[] F;
+    return correct ? 0 : 1;
 }
